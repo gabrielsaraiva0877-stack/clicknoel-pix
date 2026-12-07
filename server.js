@@ -1,98 +1,104 @@
-const http = require("http");
-const https = require("https");
-const fs = require("fs");
-const path = require("path");
+// Backend Click Store -> PushinPay
+// Variáveis de ambiente (configure no Railway):
+//   PUSHINPAY_TOKEN   = seu token da PushinPay (Painel > API)
+//   PUSHINPAY_SANDBOX = "true" para testar no sandbox (opcional)
+//   PUBLIC_URL        = URL pública deste backend, ex: https://seuapp.up.railway.app (opcional, ativa o webhook)
+//   ALLOWED_ORIGIN    = domínio do seu site, ex: https://clickstore.com.br (opcional, padrão "*")
 
-const CI = "ci_lf0hleeq6eowmss";
-const CS = "cs_bjkf8ncsttb1zb3py3xncf65h";
-const PORT = 3000;
+const express = require("express");
+const cors = require("cors");
 
-function uid() {
-  return "pix-" + Date.now() + "-" + Math.random().toString(36).substring(2, 8);
+const app = express();
+app.use(express.json());
+app.use(cors({ origin: process.env.ALLOWED_ORIGIN || "*" }));
+
+const TOKEN = process.env.PUSHINPAY_TOKEN;
+const BASE = process.env.PUSHINPAY_SANDBOX === "true"
+  ? "https://api-sandbox.pushinpay.com.br/api"
+  : "https://api.pushinpay.com.br/api";
+
+const headers = () => ({
+  Authorization: `Bearer ${TOKEN}`,
+  Accept: "application/json",
+  "Content-Type": "application/json",
+});
+
+// Guarda status recebidos via webhook (memória; reinicia junto com o servidor)
+const statusCache = new Map();
+
+function imgBase64(b64) {
+  if (!b64) return "";
+  return b64.startsWith("data:") ? b64 : `data:image/png;base64,${b64}`;
 }
 
-const server = http.createServer((req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+// Cria a cobrança PIX
+app.post("/gerar-pix", async (req, res) => {
+  try {
+    if (!TOKEN) return res.status(500).json({ message: "PUSHINPAY_TOKEN não configurado." });
 
-  if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
+    const amount = Number(req.body?.amount);
+    const centavos = Math.round(amount * 100);
+    if (!Number.isFinite(centavos) || centavos < 50) {
+      return res.status(400).json({ message: "Valor mínimo é R$ 0,50." });
+    }
 
-  if (req.method === "GET" && (req.url === "/" || req.url === "/index.html")) {
-    const filePath = path.join(__dirname, "index.html");
-    fs.readFile(filePath, (err, data) => {
-      if (err) {
-        res.writeHead(404);
-        res.end("index.html nao encontrado na pasta");
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(data);
+    const body = { value: centavos };
+    if (process.env.PUBLIC_URL) body.webhook_url = `${process.env.PUBLIC_URL}/webhook`;
+
+    const r = await fetch(`${BASE}/pix/cashIn`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify(body),
     });
-    return;
-  }
+    const j = await r.json().catch(() => ({}));
 
-  if (req.method === "POST" && req.url === "/gerar-pix") {
-    let body = "";
-    req.on("data", chunk => (body += chunk));
-    req.on("end", () => {
-      let amount;
-      try {
-        amount = JSON.parse(body).amount;
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Valor invalido" }));
-        return;
-      }
+    if (!r.ok || !j.id) {
+      return res.status(r.status || 500).json({ message: j.message || "Erro ao gerar PIX na PushinPay." });
+    }
 
-      const payload = JSON.stringify({
-        amount: amount,
-        payerName: "Cliente",
-        payerDocument: "00000000000",
-        transactionId: uid(),
-        description: "Pagamento PIX"
-      });
-
-      const options = {
-        hostname: "api.misticpay.com",
-        path: "/api/transactions/create",
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "ci": CI,
-          "cs": CS,
-          "Content-Length": Buffer.byteLength(payload)
-        }
-      };
-
-      const apiReq = https.request(options, (apiRes) => {
-        let data = "";
-        apiRes.on("data", chunk => (data += chunk));
-        apiRes.on("end", () => {
-          res.writeHead(apiRes.statusCode, { "Content-Type": "application/json" });
-          res.end(data);
-        });
-      });
-
-      apiReq.on("error", (e) => {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      });
-
-      apiReq.write(payload);
-      apiReq.end();
+    statusCache.set(j.id, j.status);
+    res.json({
+      data: {
+        id: j.id,
+        status: j.status,
+        copyPaste: j.qr_code,
+        qrCodeBase64: imgBase64(j.qr_code_base64),
+      },
     });
-    return;
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ message: "Erro de conexão com a PushinPay." });
   }
-
-  res.writeHead(404);
-  res.end("Nao encontrado");
 });
 
-server.listen(PORT, () => {
-  console.log("Servidor rodando em http://localhost:" + PORT);
+// Consulta status (o front chama a cada poucos segundos)
+app.get("/status/:id", async (req, res) => {
+  const id = req.params.id;
+  const cached = statusCache.get(id);
+  if (cached === "paid") return res.json({ status: "paid" });
+
+  try {
+    const r = await fetch(`${BASE}/transactions/${encodeURIComponent(id)}`, { headers: headers() });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return res.status(r.status).json({ status: cached || "unknown" });
+    statusCache.set(id, j.status);
+    res.json({ status: j.status });
+  } catch {
+    res.json({ status: cached || "unknown" });
+  }
 });
+
+// Webhook da PushinPay (enviado quando o status muda)
+app.post("/webhook", express.urlencoded({ extended: true }), (req, res) => {
+  const { id, status } = req.body || {};
+  if (id && status) {
+    statusCache.set(id, status);
+    console.log(`Webhook PushinPay: ${id} -> ${status}`);
+  }
+  res.sendStatus(200);
+});
+
+app.get("/", (_, res) => res.send("OK"));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`));

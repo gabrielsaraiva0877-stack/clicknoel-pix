@@ -320,7 +320,7 @@
     <span class="field-label">Valor a Pagar</span>
     <div class="valor-box">
       <span class="rs">R$</span>
-      <input type="number" id="valor" placeholder="0,00" min="0.01" step="0.01" autofocus />
+      <input type="number" id="valor" placeholder="0,00" min="0.50" step="0.01" autofocus />
     </div>
 
     <div class="erro" id="erro"></div>
@@ -351,9 +351,9 @@
       <div class="pix-titulo">📱 Escaneie o QR Code</div>
     </div>
 
-    <div class="timer-bar">
-      <div class="timer-dot"></div>
-      <span>Aguardando pagamento...</span>
+    <div class="timer-bar" id="timerBar">
+      <div class="timer-dot" id="timerDot"></div>
+      <span id="statusTxt">Aguardando pagamento...</span>
       <span id="timer" style="margin-left:auto;font-family:'Rajdhani',sans-serif;font-size:16px;font-weight:600;">5:00</span>
     </div>
 
@@ -389,7 +389,11 @@
 </div>
 
 <script>
+// URL do seu backend no Railway (o que roda o server.js)
+const API_URL = "https://clicknoel-pix-production.up.railway.app";
+
 let timerInterval = null;
+let statusInterval = null;
 
 function uid() {
   return "pix-" + Date.now() + "-" + Math.random().toString(36).substring(2, 8);
@@ -400,8 +404,8 @@ async function gerarPix() {
   const erroEl = document.getElementById("erro");
   erroEl.style.display = "none";
 
-  if (!val || val <= 0) {
-    erroEl.textContent = "Informe um valor válido.";
+  if (!val || val < 0.5) {
+    erroEl.textContent = "Informe um valor válido (mínimo R$ 0,50).";
     erroEl.style.display = "block";
     return;
   }
@@ -412,7 +416,7 @@ async function gerarPix() {
   document.getElementById("telaPix").style.display = "none";
 
   try {
-    const resp = await fetch("https://clicknoel-pix-production.up.railway.app/gerar-pix", {
+    const resp = await fetch(API_URL + "/gerar-pix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ amount: val })
@@ -432,7 +436,9 @@ async function gerarPix() {
     document.getElementById("btnCopiar").textContent = "Copiar";
     document.getElementById("btnCopiar").classList.remove("copiado");
 
+    resetStatusBar();
     iniciarTimer(300);
+    acompanharPagamento(d.id);
 
     document.getElementById("telaLoader").style.display = "none";
     document.getElementById("telaPix").style.display = "block";
@@ -454,7 +460,7 @@ function iniciarTimer(segundos) {
     const m = Math.floor(restante / 60);
     const s = restante % 60;
     el.textContent = m + ":" + String(s).padStart(2, "0");
-    if (restante <= 0) { clearInterval(timerInterval); el.textContent = "Expirado"; }
+    if (restante <= 0) { clearInterval(timerInterval); clearInterval(statusInterval); el.textContent = "Expirado"; }
     restante--;
   }
   atualizar();
@@ -478,8 +484,43 @@ async function copiar() {
   }
 }
 
+function resetStatusBar() {
+  document.getElementById("timerBar").style.borderColor = "rgba(255,193,7,0.3)";
+  document.getElementById("timerBar").style.color = "#FFC107";
+  document.getElementById("timerDot").style.background = "#FFC107";
+  document.getElementById("statusTxt").textContent = "Aguardando pagamento...";
+  document.getElementById("timer").style.display = "";
+}
+
+function acompanharPagamento(id) {
+  if (statusInterval) clearInterval(statusInterval);
+  if (!id) return;
+  statusInterval = setInterval(async () => {
+    try {
+      const r = await fetch(API_URL + "/status/" + encodeURIComponent(id));
+      const j = await r.json();
+      if (j.status === "paid") {
+        clearInterval(statusInterval);
+        clearInterval(timerInterval);
+        const bar = document.getElementById("timerBar");
+        bar.style.borderColor = "rgba(34,197,94,0.4)";
+        bar.style.color = "#22c55e";
+        document.getElementById("timerDot").style.background = "#22c55e";
+        document.getElementById("statusTxt").textContent = "✅ Pagamento confirmado!";
+        document.getElementById("timer").style.display = "none";
+      } else if (j.status === "expired" || j.status === "canceled") {
+        clearInterval(statusInterval);
+        clearInterval(timerInterval);
+        document.getElementById("statusTxt").textContent = "PIX expirado";
+        document.getElementById("timer").textContent = "";
+      }
+    } catch {}
+  }, 4000);
+}
+
 function novo() {
   if (timerInterval) clearInterval(timerInterval);
+  if (statusInterval) clearInterval(statusInterval);
   document.getElementById("telaPix").style.display = "none";
   document.getElementById("telaForm").style.display = "block";
   document.getElementById("valor").value = "";
