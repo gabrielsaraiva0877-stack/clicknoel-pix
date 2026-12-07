@@ -98,7 +98,9 @@ app.post("/webhook", express.urlencoded({ extended: true }), (req, res) => {
   res.sendStatus(200);
 });
 
-app.get("/", (_, res) => res.send("OK"));
+// Página de pagamento (index.html na mesma pasta do server.js)
+const path = require("path");
+app.get("/", (_, res) => res.sendFile(path.join(__dirname, "index.html")));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`));
